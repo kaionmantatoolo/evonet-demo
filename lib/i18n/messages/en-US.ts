@@ -157,6 +157,14 @@ export interface SiteMessages {
     initializeReinit: string;
     refreshSessionAndReinit: string;
     previewDisabled: string;
+    preparingPreview: string;
+    bootOverlayTitle: string;
+    bootLogBuilding: string;
+    bootLogPosting: (target: string) => string;
+    bootLogSessionOk: (sessionId: string) => string;
+    bootLogInit: string;
+    bootLogReady: string;
+    bootLogFailed: (message: string) => string;
     highlightUiControls: string;
     uiConfigTitle: string;
     uiConfigSubtitle: string;
@@ -421,7 +429,15 @@ export const EN_US: SiteMessages = {
       "This session was already used for a payment. Re-init alone will fail — refresh the session first (button below does both).",
     initializeReinit: "Initialize / Re-init",
     refreshSessionAndReinit: "Refresh & Re-init",
-    previewDisabled: "Preview is disabled because sessionID is missing or placeholder.",
+    previewDisabled: "Create a session to load the preview.",
+    preparingPreview: "Preparing Drop-in preview…",
+    bootOverlayTitle: "Interaction",
+    bootLogBuilding: "Building interaction request…",
+    bootLogPosting: (target) => `POST /api/evonet/session · ${target}`,
+    bootLogSessionOk: (sessionId) => `Session created · ${sessionId}`,
+    bootLogInit: "Initializing Drop-in…",
+    bootLogReady: "Drop-in ready",
+    bootLogFailed: (message) => `Failed · ${message}`,
     highlightUiControls: "Highlight controls",
     uiConfigTitle: "UI Config JSON (UI Options + Appearance only)",
     uiConfigSubtitle: "UI options + appearance JSON",

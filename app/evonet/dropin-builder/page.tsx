@@ -36,6 +36,10 @@ import {
 } from "@/components/dropin-builder/AppearanceTabs";
 import { AppearanceSectionCard } from "@/components/dropin-builder/AppearanceSectionCard";
 import { DropinPreviewStage } from "@/components/dropin-builder/DropinPreviewStage";
+import {
+  SessionBootOverlay,
+  type SessionBootLine,
+} from "@/components/dropin-builder/SessionBootOverlay";
 import { UiConfigImportPanel } from "@/components/dropin-builder/UiConfigImportPanel";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { LocaleSwitcher } from "@/components/LocaleSwitcher";
@@ -127,6 +131,10 @@ import type {
 const DEFAULT_ENVIRONMENT = getEvonetEnvironment();
 const DEFAULT_SESSION_ID =
   process.env.NEXT_PUBLIC_EVONET_SESSION_ID ?? "REPLACE_WITH_REAL_SESSION_ID";
+/** Preview boot overlay fade-out after Drop-in is ready. */
+const BOOT_OVERLAY_EXIT_MS = 520;
+/** If Drop-in never reports init, still release the overlay. */
+const BOOT_OVERLAY_SDK_TIMEOUT_MS = 12000;
 /** Evonet blue CTA class — see `.storefront-cta` in globals.css */
 const OPEN_STOREFRONT_BUTTON_CLASS = "storefront-cta";
 /** Figma sidebar-tabs: slate track, white active chip, Evonet blue label. */
@@ -353,7 +361,25 @@ function DropinBuilderPage() {
 
   const [mountedAt, setMountedAt] = useState<string>("");
   const [sessionID, setSessionID] = useState(DEFAULT_SESSION_ID);
-  const [isCreatingSession, setIsCreatingSession] = useState(false);
+  /** True until the first auto-create lands — avoids a flash of the empty preview. */
+  const [isCreatingSession, setIsCreatingSession] = useState(
+    () =>
+      !DEFAULT_SESSION_ID.trim() ||
+      DEFAULT_SESSION_ID === "REPLACE_WITH_REAL_SESSION_ID"
+  );
+  const [bootOverlayOpen, setBootOverlayOpen] = useState(
+    () =>
+      !DEFAULT_SESSION_ID.trim() ||
+      DEFAULT_SESSION_ID === "REPLACE_WITH_REAL_SESSION_ID"
+  );
+  const [bootOverlayExiting, setBootOverlayExiting] = useState(false);
+  const [bootOverlayLines, setBootOverlayLines] = useState<SessionBootLine[]>(
+    []
+  );
+  const bootLineSeqRef = useRef(0);
+  const bootExpectInitRef = useRef<number | null>(null);
+  const bootExitTimerRef = useRef<number | null>(null);
+  const bootSdkTimerRef = useRef<number | null>(null);
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [interactionBodyEnabled, setInteractionBodyEnabled] = useState(false);
   const [interactionBodyText, setInteractionBodyText] = useState("");
@@ -1002,6 +1028,60 @@ function DropinBuilderPage() {
     window.setTimeout(() => setBuilderWarped(false), STOREFRONT_MORPH_MS);
   }, []);
 
+  const clearBootTimers = useCallback(() => {
+    if (bootExitTimerRef.current) {
+      window.clearTimeout(bootExitTimerRef.current);
+      bootExitTimerRef.current = null;
+    }
+    if (bootSdkTimerRef.current) {
+      window.clearTimeout(bootSdkTimerRef.current);
+      bootSdkTimerRef.current = null;
+    }
+  }, []);
+
+  const pushBootLine = useCallback(
+    (text: string, tone: SessionBootLine["tone"] = "info") => {
+      const id = `boot-${++bootLineSeqRef.current}`;
+      setBootOverlayLines((previous) => [...previous, { id, text, tone }]);
+    },
+    []
+  );
+
+  const beginBootOverlay = useCallback(() => {
+    clearBootTimers();
+    bootExpectInitRef.current = null;
+    bootLineSeqRef.current = 0;
+    setBootOverlayExiting(false);
+    setBootOverlayLines([]);
+    setBootOverlayOpen(true);
+  }, [clearBootTimers]);
+
+  const finishBootOverlay = useCallback(
+    (tone: "ok" | "error" = "ok") => {
+      if (bootExitTimerRef.current) return;
+      if (tone === "ok") {
+        pushBootLine(t.bootLogReady, "ok");
+      }
+      bootExpectInitRef.current = null;
+      if (bootSdkTimerRef.current) {
+        window.clearTimeout(bootSdkTimerRef.current);
+        bootSdkTimerRef.current = null;
+      }
+      setBootOverlayExiting(true);
+      bootExitTimerRef.current = window.setTimeout(() => {
+        setBootOverlayOpen(false);
+        setBootOverlayExiting(false);
+        setBootOverlayLines([]);
+        bootExitTimerRef.current = null;
+      }, BOOT_OVERLAY_EXIT_MS);
+    },
+    [pushBootLine, t.bootLogReady]
+  );
+
+  useEffect(() => {
+    return () => clearBootTimers();
+  }, [clearBootTimers]);
+
   const handleCreateSession = async (options?: {
     environmentOverride?: string;
     interactionBodyEnabled?: boolean;
@@ -1017,6 +1097,9 @@ function DropinBuilderPage() {
       );
       return;
     }
+    const waitForEmbeddedSdk = mode === "embedded";
+    beginBootOverlay();
+    pushBootLine(t.bootLogBuilding);
     setIsCreatingSession(true);
     try {
       const parsedAmount = Number.parseFloat(orderAmount);
@@ -1061,6 +1144,7 @@ function DropinBuilderPage() {
         (interactionBody && orderIdFromInteractionBody(interactionBody)) ||
         generatedOrderId;
       lastOrderIdRef.current = newOrderId;
+      pushBootLine(t.bootLogPosting(targetForSession));
       const response = await fetch("/api/evonet/session", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1102,11 +1186,28 @@ function DropinBuilderPage() {
       prevStructuralFingerprintRef.current = "";
       setPreviewFallbackBadge(null);
       setPreviewEvents([]);
-      setSdkInitGeneration((value) => value + 1);
+      pushBootLine(t.bootLogSessionOk(data.sessionId), "ok");
+      if (waitForEmbeddedSdk) {
+        pushBootLine(t.bootLogInit);
+        setSdkInitGeneration((value) => {
+          const next = value + 1;
+          bootExpectInitRef.current = next;
+          return next;
+        });
+        bootSdkTimerRef.current = window.setTimeout(() => {
+          if (bootExpectInitRef.current == null) return;
+          finishBootOverlay("ok");
+        }, BOOT_OVERLAY_SDK_TIMEOUT_MS);
+      } else {
+        setSdkInitGeneration((value) => value + 1);
+        finishBootOverlay("ok");
+      }
     } catch (error) {
       const message =
         error instanceof Error ? error.message : "Unexpected error creating session ID.";
       setSessionError(message);
+      pushBootLine(t.bootLogFailed(message), "error");
+      finishBootOverlay("error");
     } finally {
       setIsCreatingSession(false);
     }
@@ -1534,6 +1635,10 @@ function DropinBuilderPage() {
       typeof window !== "undefined" &&
       parseEvonetReturnParams(new URLSearchParams(window.location.search))
     ) {
+      setIsCreatingSession(false);
+      setBootOverlayOpen(false);
+      setBootOverlayExiting(false);
+      setBootOverlayLines([]);
       return;
     }
     const storedTarget = readStoredTargetOverride();
@@ -1756,11 +1861,19 @@ function DropinBuilderPage() {
                     </div>
                     <div className="rounded-none border border-[#bedbff] bg-[#eff6ff] px-3 py-2 text-sm text-[#162456] dark:border-blue-400/40 dark:bg-blue-950/40 dark:text-blue-100">
                       <span className="font-medium">{t.currentSessionId}</span>{" "}
-                      <CopyableIdInline
-                        value={sessionID || "N/A"}
-                        label="sessionID"
-                        className="align-middle text-[#162456] dark:text-blue-100"
-                      />
+                      {canRenderPreview ? (
+                        <CopyableIdInline
+                          value={sessionID}
+                          label="sessionID"
+                          className="align-middle text-[#162456] dark:text-blue-100"
+                        />
+                      ) : (
+                        <span className="align-middle text-[#162456]/70 dark:text-blue-100/70">
+                          {isCreatingSession
+                            ? t.creatingSession
+                            : t.previewDisabled}
+                        </span>
+                      )}
                       {sessionSpent ? (
                         <span className="mt-1 block text-xs text-amber-700 dark:text-amber-400">
                           {t.sessionSpentHint}
@@ -2674,7 +2787,9 @@ function DropinBuilderPage() {
                       className="h-auto min-h-8 w-full whitespace-normal sm:w-auto"
                       onClick={handlePreviewInit}
                       disabled={
-                        isCreatingSession || (!canRenderPreview && !sessionSpent)
+                        isCreatingSession ||
+                        (bootOverlayOpen && !bootOverlayExiting) ||
+                        (!canRenderPreview && !sessionSpent)
                       }
                     >
                       {isCreatingSession
@@ -2687,7 +2802,10 @@ function DropinBuilderPage() {
                       variant="outline"
                       className="h-auto min-h-8 w-full whitespace-normal border-border bg-background text-foreground shadow-none sm:w-auto hover:bg-muted/60"
                       onClick={() => void handleCreateSession()}
-                      disabled={isCreatingSession}
+                      disabled={
+                        isCreatingSession ||
+                        (bootOverlayOpen && !bootOverlayExiting)
+                      }
                     >
                       {isCreatingSession
                         ? t.creatingSession
@@ -2746,11 +2864,6 @@ function DropinBuilderPage() {
                       </AccordionContent>
                     </AccordionItem>
                   </Accordion>
-                  {!canRenderPreview && !sessionSpent ? (
-                    <Alert severity="warning" variant="outlined">
-                      {t.previewDisabled}
-                    </Alert>
-                  ) : null}
                   <DemoTransactionWarning
                     environment={environment}
                     sx={{ mb: 2, wordBreak: "break-word" }}
@@ -2797,19 +2910,39 @@ function DropinBuilderPage() {
                       </Button>
                     </div>
                   ) : (
-                    <DropinPreviewStage
-                      pulsesEnabled={previewWithPulses}
-                      onPulsesChange={setPreviewWithPulses}
-                    >
-                      <EvonetDropinHost
-                        config={dropinConfigForPreview}
-                        initGeneration={sdkInitGeneration}
-                        pulseKey={activePulseKey}
-                        onEvent={handleDropinPreviewEvent}
-                        onSdkInitApplied={(info) => setLastSdkInitInfo(info)}
-                        compact
+                    <div className="relative">
+                      <DropinPreviewStage
+                        pulsesEnabled={previewWithPulses}
+                        onPulsesChange={setPreviewWithPulses}
+                      >
+                        {canRenderPreview ? (
+                          <EvonetDropinHost
+                            config={dropinConfigForPreview}
+                            initGeneration={sdkInitGeneration}
+                            pulseKey={activePulseKey}
+                            onEvent={handleDropinPreviewEvent}
+                            onSdkInitApplied={(info) => {
+                              setLastSdkInitInfo(info);
+                              if (
+                                bootExpectInitRef.current != null &&
+                                info.initGeneration === bootExpectInitRef.current
+                              ) {
+                                finishBootOverlay("ok");
+                              }
+                            }}
+                            compact
+                          />
+                        ) : (
+                          <div className="min-h-[220px]" aria-hidden />
+                        )}
+                      </DropinPreviewStage>
+                      <SessionBootOverlay
+                        open={bootOverlayOpen}
+                        exiting={bootOverlayExiting}
+                        title={t.bootOverlayTitle}
+                        lines={bootOverlayLines}
                       />
-                    </DropinPreviewStage>
+                    </div>
                   )}
                   <DropinModePreviewShell
                     mode={mode}
